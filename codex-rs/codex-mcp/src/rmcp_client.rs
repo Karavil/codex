@@ -955,7 +955,11 @@ async fn make_rmcp_client(
         .resolve_server_environment(server_name, &config)
         .map_err(|err| StartupOutcomeError::from(anyhow!(err)))?;
     let is_local_environment = config.is_local_environment();
-    let McpServerConfig { transport, .. } = config;
+    let McpServerConfig {
+        transport,
+        oauth_resource,
+        ..
+    } = config;
 
     match transport {
         McpServerTransportConfig::Stdio {
@@ -1013,6 +1017,7 @@ async fn make_rmcp_client(
             RmcpClient::new_streamable_http_client(
                 server_name,
                 &url,
+                oauth_resource,
                 resolved_bearer_token,
                 http_headers,
                 env_http_headers,

@@ -90,6 +90,7 @@ pub(crate) async fn create_client_with_http_client(
     let client = RmcpClient::new_streamable_http_client(
         "test-streamable-http",
         &format!("{base_url}/mcp"),
+        /*oauth_resource*/ None,
         Some("test-bearer".to_string()),
         /*http_headers*/ None,
         /*env_http_headers*/ None,
@@ -134,6 +135,7 @@ pub(crate) async fn create_remote_client(
     let client = RmcpClient::new_streamable_http_client(
         "test-streamable-http-remote",
         &format!("{base_url}/mcp"),
+        /*oauth_resource*/ None,
         Some("test-bearer".to_string()),
         /*http_headers*/ None,
         /*env_http_headers*/ None,

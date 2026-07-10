@@ -125,6 +125,7 @@ enum TransportRecipe {
     StreamableHttp {
         server_name: String,
         url: String,
+        oauth_resource: Option<String>,
         bearer_token: Option<String>,
         http_headers: Option<HashMap<String, String>>,
         env_http_headers: Option<HashMap<String, String>>,
@@ -391,6 +392,7 @@ impl RmcpClient {
     pub async fn new_streamable_http_client(
         server_name: &str,
         url: &str,
+        oauth_resource: Option<String>,
         bearer_token: Option<String>,
         http_headers: Option<HashMap<String, String>>,
         env_http_headers: Option<HashMap<String, String>>,
@@ -402,6 +404,7 @@ impl RmcpClient {
         let transport_recipe = TransportRecipe::StreamableHttp {
             server_name: server_name.to_string(),
             url: url.to_string(),
+            oauth_resource,
             bearer_token,
             http_headers,
             env_http_headers,
@@ -784,6 +787,7 @@ impl RmcpClient {
             TransportRecipe::StreamableHttp {
                 server_name,
                 url,
+                oauth_resource,
                 bearer_token,
                 http_headers,
                 env_http_headers,
@@ -850,6 +854,7 @@ impl RmcpClient {
                     match create_oauth_transport_and_runtime(
                         server_name,
                         url,
+                        oauth_resource.as_deref(),
                         initial_tokens.clone(),
                         credential_store,
                         default_headers.clone(),
@@ -1193,6 +1198,7 @@ impl RmcpClient {
 async fn create_oauth_transport_and_runtime(
     server_name: &str,
     url: &str,
+    oauth_resource: Option<&str>,
     initial_tokens: StoredOAuthTokens,
     credential_store: ResolvedOAuthCredentialStore,
     default_headers: HeaderMap,
@@ -1201,10 +1207,13 @@ async fn create_oauth_transport_and_runtime(
     StreamableHttpClientTransport<AuthClient<StreamableHttpClientAdapter>>,
     OAuthPersistor,
 )> {
-    let oauth_http_client = Arc::new(OAuthHttpClientAdapter::new(
-        http_client.clone(),
-        default_headers.clone(),
-    ));
+    let oauth_http_client =
+        OAuthHttpClientAdapter::new(http_client.clone(), default_headers.clone());
+    let oauth_http_client = match oauth_resource {
+        Some(resource) => oauth_http_client.with_resource_override(resource),
+        None => oauth_http_client,
+    };
+    let oauth_http_client = Arc::new(oauth_http_client);
     let mut oauth_state =
         OAuthState::new_with_oauth_http_client(url.to_string(), oauth_http_client).await?;
 

@@ -532,7 +532,12 @@ impl OauthLoginFlow {
             http_client,
         } = http_context;
         let default_headers = build_default_headers(http_headers, env_http_headers)?;
-        let oauth_http_client = Arc::new(OAuthHttpClientAdapter::new(http_client, default_headers));
+        let oauth_http_client = OAuthHttpClientAdapter::new(http_client, default_headers);
+        let oauth_http_client = match oauth_resource {
+            Some(resource) => oauth_http_client.with_resource_override(resource),
+            None => oauth_http_client,
+        };
+        let oauth_http_client = Arc::new(oauth_http_client);
 
         let scope_refs: Vec<&str> = scopes.iter().map(String::as_str).collect();
         let oauth_state = start_authorization(
@@ -543,7 +548,7 @@ impl OauthLoginFlow {
             oauth_client_id,
         )
         .await?;
-        let auth_url = append_query_param(
+        let auth_url = replace_query_param(
             &oauth_state.get_authorization_url().await?,
             "resource",
             oauth_resource,
@@ -690,7 +695,7 @@ async fn start_authorization(
     ))
 }
 
-fn append_query_param(url: &str, key: &str, value: Option<&str>) -> String {
+fn replace_query_param(url: &str, key: &str, value: Option<&str>) -> String {
     let Some(value) = value else {
         return url.to_string();
     };
@@ -699,7 +704,16 @@ fn append_query_param(url: &str, key: &str, value: Option<&str>) -> String {
         return url.to_string();
     }
     if let Ok(mut parsed) = Url::parse(url) {
-        parsed.query_pairs_mut().append_pair(key, value);
+        let pairs = parsed
+            .query_pairs()
+            .filter(|(candidate, _)| candidate != key)
+            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+            .collect::<Vec<_>>();
+        parsed
+            .query_pairs_mut()
+            .clear()
+            .extend_pairs(pairs)
+            .append_pair(key, value);
         return parsed.to_string();
     }
     let encoded = urlencoding::encode(value);
@@ -710,25 +724,28 @@ fn append_query_param(url: &str, key: &str, value: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::Mutex;
 
     use axum::Json;
     use axum::Router;
     use axum::routing::get;
+    use axum::routing::post;
     use codex_exec_server::ReqwestHttpClient;
     use pretty_assertions::assert_eq;
     use reqwest::Url;
     use reqwest::header::HeaderMap;
     use serde_json::json;
     use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
 
     use super::CallbackOutcome;
     use super::OAuthHttpClientAdapter;
     use super::OAuthProviderError;
     use super::append_callback_id_to_redirect_uri;
-    use super::append_query_param;
     use super::callback_id_from_server_url;
     use super::callback_path_from_redirect_uri;
     use super::parse_oauth_callback;
+    use super::replace_query_param;
     use super::start_authorization;
 
     async fn spawn_oauth_metadata_server() -> String {
@@ -768,6 +785,65 @@ mod tests {
         base_url
     }
 
+    async fn spawn_oauth_token_server() -> (String, oneshot::Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind OAuth listener");
+        let addr = listener.local_addr().expect("read OAuth listener addr");
+        let base_url = format!("http://{addr}");
+        let metadata = json!({
+            "authorization_endpoint": format!("{base_url}/oauth/authorize"),
+            "token_endpoint": format!("{base_url}/oauth/token"),
+            "scopes_supported": ["read"],
+        });
+        let path_scoped_metadata = metadata.clone();
+        let (token_request_tx, token_request_rx) = oneshot::channel();
+        let token_request_tx = Arc::new(Mutex::new(Some(token_request_tx)));
+        let app = Router::new()
+            .route(
+                "/.well-known/oauth-authorization-server/mcp",
+                get(move || {
+                    let metadata = path_scoped_metadata.clone();
+                    async move { Json(metadata) }
+                }),
+            )
+            .route(
+                "/.well-known/oauth-authorization-server",
+                get(move || {
+                    let metadata = metadata.clone();
+                    async move { Json(metadata) }
+                }),
+            )
+            .route(
+                "/oauth/token",
+                post(move |body: String| {
+                    let token_request_tx = Arc::clone(&token_request_tx);
+                    async move {
+                        if let Some(sender) = token_request_tx
+                            .lock()
+                            .expect("lock token request sender")
+                            .take()
+                        {
+                            let _ = sender.send(body);
+                        }
+                        Json(json!({
+                            "access_token": "access-token",
+                            "token_type": "Bearer",
+                            "expires_in": 3600,
+                        }))
+                    }
+                }),
+            );
+
+        tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("serve OAuth server");
+        });
+
+        (base_url, token_request_rx)
+    }
+
     #[tokio::test]
     async fn start_authorization_uses_configured_client_id() {
         let base_url = spawn_oauth_metadata_server().await;
@@ -795,6 +871,59 @@ mod tests {
             .map(|(_, value)| value.into_owned());
 
         assert_eq!(client_id.as_deref(), Some("eci-prd-pub-codex-123"));
+    }
+
+    #[tokio::test]
+    async fn oauth_resource_override_applies_to_authorization_and_token_requests() {
+        let (base_url, token_request_rx) = spawn_oauth_token_server().await;
+        let resource = "api://executor-client";
+        let oauth_http_client =
+            OAuthHttpClientAdapter::new(Arc::new(ReqwestHttpClient), HeaderMap::new())
+                .with_resource_override(resource);
+        let mut oauth_state = start_authorization(
+            &format!("{base_url}/mcp"),
+            Arc::new(oauth_http_client),
+            &["read"],
+            "http://127.0.0.1/callback",
+            Some("eci-prd-pub-codex-123"),
+        )
+        .await
+        .expect("start OAuth authorization");
+        let authorization_url = replace_query_param(
+            &oauth_state
+                .get_authorization_url()
+                .await
+                .expect("read authorization URL"),
+            "resource",
+            Some(resource),
+        );
+        let authorization_url =
+            Url::parse(&authorization_url).expect("authorization URL should parse");
+        let resources = authorization_url
+            .query_pairs()
+            .filter(|(key, _)| key == "resource")
+            .map(|(_, value)| value.into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(resources, vec![resource]);
+        let state = authorization_url
+            .query_pairs()
+            .find(|(key, _)| key == "state")
+            .map(|(_, value)| value.into_owned())
+            .expect("authorization URL should include state");
+
+        oauth_state
+            .handle_callback("authorization-code", &state)
+            .await
+            .expect("exchange authorization code");
+        let token_request = token_request_rx.await.expect("capture token request");
+        let mut token_request_url = Url::parse("https://oauth.invalid/").expect("parse form URL");
+        token_request_url.set_query(Some(&token_request));
+        let token_resources = token_request_url
+            .query_pairs()
+            .filter(|(key, _)| key == "resource")
+            .map(|(_, value)| value.into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(token_resources, vec![resource]);
     }
 
     #[test]
@@ -901,8 +1030,8 @@ mod tests {
     }
 
     #[test]
-    fn append_query_param_adds_resource_to_absolute_url() {
-        let url = append_query_param(
+    fn replace_query_param_adds_resource_to_absolute_url() {
+        let url = replace_query_param(
             "https://example.com/authorize?scope=read",
             "resource",
             Some("https://api.example.com"),
@@ -915,8 +1044,25 @@ mod tests {
     }
 
     #[test]
-    fn append_query_param_ignores_empty_values() {
-        let url = append_query_param(
+    fn replace_query_param_replaces_all_existing_values() {
+        let url = replace_query_param(
+            "https://example.com/authorize?resource=https%3A%2F%2Fmcp.example.com&scope=read&resource=https%3A%2F%2Fold.example.com",
+            "resource",
+            Some("api://client-id"),
+        );
+        let parsed = Url::parse(&url).expect("authorization URL should parse");
+        let resources = parsed
+            .query_pairs()
+            .filter(|(key, _)| key == "resource")
+            .map(|(_, value)| value.into_owned())
+            .collect::<Vec<_>>();
+
+        assert_eq!(resources, vec!["api://client-id"]);
+    }
+
+    #[test]
+    fn replace_query_param_ignores_empty_values() {
+        let url = replace_query_param(
             "https://example.com/authorize?scope=read",
             "resource",
             Some("   "),
@@ -926,8 +1072,8 @@ mod tests {
     }
 
     #[test]
-    fn append_query_param_handles_unparseable_url() {
-        let url = append_query_param("not a url", "resource", Some("api/resource"));
+    fn replace_query_param_handles_unparseable_url() {
+        let url = replace_query_param("not a url", "resource", Some("api/resource"));
 
         assert_eq!(url, "not a url?resource=api%2Fresource");
     }

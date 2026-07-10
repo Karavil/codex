@@ -41,6 +41,7 @@ const EXPIRED_ACCESS_TOKEN: &str = "expired-access-token";
 const REFRESH_TOKEN: &str = "valid-refresh-token";
 const REFRESHED_ACCESS_TOKEN: &str = "refreshed-access-token";
 const CHILD_SERVER_URL_ENV: &str = "MCP_TEST_OAUTH_STARTUP_SERVER_URL";
+const CHILD_OAUTH_RESOURCE_ENV: &str = "MCP_TEST_OAUTH_STARTUP_RESOURCE";
 const UNREFRESHABLE_SERVER_URL: &str = "https://unrefreshable.example/mcp";
 const UNEXPIRED_SERVER_URL: &str = "https://unexpired.example/mcp";
 const REFRESHABLE_SERVER_URL: &str = "https://refreshable.example/mcp";
@@ -64,6 +65,7 @@ async fn refreshes_expired_persisted_token_before_initialize() -> anyhow::Result
         .and(body_string_contains(format!(
             "refresh_token={REFRESH_TOKEN}"
         )))
+        .and(body_string_contains("resource=api%3A%2F%2Fexecutor-client"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "access_token": REFRESHED_ACCESS_TOKEN,
             "token_type": "Bearer",
@@ -116,6 +118,7 @@ async fn refreshes_expired_persisted_token_before_initialize() -> anyhow::Result
         .args(["oauth_startup_child", "--exact", "--ignored", "--nocapture"])
         .env("CODEX_HOME", codex_home.path())
         .env(CHILD_SERVER_URL_ENV, server_url)
+        .env(CHILD_OAUTH_RESOURCE_ENV, "api://executor-client")
         .status()
         .await?;
     assert!(status.success(), "OAuth startup child failed: {status}");
@@ -290,6 +293,7 @@ async fn auth_status(server_url: &str) -> anyhow::Result<McpAuthState> {
 #[ignore = "spawned by refreshes_expired_persisted_token_before_initialize"]
 async fn oauth_startup_child() -> anyhow::Result<()> {
     let server_url = std::env::var(CHILD_SERVER_URL_ENV)?;
+    let oauth_resource = std::env::var(CHILD_OAUTH_RESOURCE_ENV)?;
 
     // Save an expired access token with a valid refresh token so startup must
     // refresh before sending the initialize request.
@@ -320,6 +324,7 @@ async fn oauth_startup_child() -> anyhow::Result<()> {
     let client = RmcpClient::new_streamable_http_client(
         SERVER_NAME,
         &server_url,
+        Some(oauth_resource),
         /*bearer_token*/ None,
         /*http_headers*/ None,
         /*env_http_headers*/ None,
@@ -360,6 +365,7 @@ async fn expired_unrefreshable_startup_child() -> anyhow::Result<()> {
     let client = RmcpClient::new_streamable_http_client(
         SERVER_NAME,
         &server_url,
+        /*oauth_resource*/ None,
         /*bearer_token*/ None,
         /*http_headers*/ None,
         /*env_http_headers*/ None,

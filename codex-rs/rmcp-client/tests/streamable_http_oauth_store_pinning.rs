@@ -228,6 +228,7 @@ async fn auto_store_remains_pinned_across_session_recovery_child() -> anyhow::Re
     let client = RmcpClient::new_streamable_http_client(
         SERVER_NAME,
         &server_url,
+        /*oauth_resource*/ None,
         /*bearer_token*/ None,
         /*http_headers*/ None,
         /*env_http_headers*/ None,

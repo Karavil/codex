@@ -9,6 +9,8 @@ use codex_exec_server::HttpRedirectPolicy;
 use codex_exec_server::HttpRequestParams;
 use oauth2::HttpRequest;
 use oauth2::HttpResponse;
+use reqwest::Url;
+use reqwest::header::CONTENT_TYPE;
 use reqwest::header::HeaderMap;
 use rmcp::transport::auth::OAuthHttpClient;
 use rmcp::transport::auth::OAuthHttpClientError;
@@ -23,6 +25,7 @@ static NEXT_OAUTH_REQUEST_ID: AtomicU64 = AtomicU64::new(0);
 pub(crate) struct OAuthHttpClientAdapter {
     http_client: Arc<dyn HttpClient>,
     default_headers: HeaderMap,
+    resource_override: Option<String>,
 }
 
 impl OAuthHttpClientAdapter {
@@ -30,7 +33,16 @@ impl OAuthHttpClientAdapter {
         Self {
             http_client,
             default_headers,
+            resource_override: None,
         }
+    }
+
+    pub(crate) fn with_resource_override(mut self, resource: &str) -> Self {
+        let resource = resource.trim();
+        if !resource.is_empty() {
+            self.resource_override = Some(resource.to_string());
+        }
+        self
     }
 
     async fn execute_request(
@@ -48,7 +60,16 @@ impl OAuthHttpClientAdapter {
                 ));
             }
         };
-        let (parts, body) = request.into_parts();
+        let (parts, mut body) = request.into_parts();
+        let is_form_request = parts
+            .headers
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .is_some_and(|value| value.eq_ignore_ascii_case("application/x-www-form-urlencoded"));
+        if is_form_request && let Some(resource) = self.resource_override.as_deref() {
+            body = replace_form_parameter(&body, "resource", resource)?;
+        }
         let mut headers = self.default_headers.clone();
         for name in parts.headers.keys() {
             headers.remove(name);
@@ -107,6 +128,28 @@ impl OAuthHttpClientAdapter {
             .body(body)
             .map_err(|error| OAuthHttpClientError::new(error.to_string()))
     }
+}
+
+fn replace_form_parameter(
+    body: &[u8],
+    key: &str,
+    value: &str,
+) -> Result<Vec<u8>, OAuthHttpClientError> {
+    let body =
+        std::str::from_utf8(body).map_err(|error| OAuthHttpClientError::new(error.to_string()))?;
+    let mut form = Url::parse("https://oauth.invalid/")
+        .map_err(|error| OAuthHttpClientError::new(error.to_string()))?;
+    form.set_query(Some(body));
+    let pairs = form
+        .query_pairs()
+        .filter(|(candidate, _)| candidate != key)
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect::<Vec<_>>();
+    {
+        let mut query = form.query_pairs_mut();
+        query.clear().extend_pairs(pairs).append_pair(key, value);
+    }
+    Ok(form.query().unwrap_or_default().as_bytes().to_vec())
 }
 
 impl OAuthHttpClient for OAuthHttpClientAdapter {
